@@ -1,5 +1,3 @@
-"""MW.1.1 Basic Statistics and MW.1.2 Overview Visualization."""
-
 from pathlib import Path
 
 import numpy as np
