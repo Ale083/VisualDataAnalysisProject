@@ -1,6 +1,7 @@
 import tkinter as tk
 
 import mw1
+import mw2
 
 window = tk.Tk()
 window.title("Visual Data Analysis")
@@ -15,6 +16,18 @@ tk.Button(
     window,
     text="Run MW.1 - Car",
     command=lambda: mw1.main("car"),
+).pack(padx=30, pady=10)
+
+tk.Button(
+    window,
+    text="Run MW.2 - Train",
+    command=lambda: mw2.main("train"),
+).pack(padx=30, pady=10)
+
+tk.Button(
+    window,
+    text="Run MW.2 - Car",
+    command=lambda: mw2.main("car"),
 ).pack(padx=30, pady=10)
 
 window.mainloop()
