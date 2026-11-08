@@ -43,11 +43,11 @@ def add_density_contours(renderer, density_slice, density_min, density_max):
     '''
     Draw 10 density isolines and label one point on each line
     '''
-    #Create ten evenly spaced density values for the contour lines.
     contour = vtk.vtkContourFilter()
     contour.SetInputConnection(density_slice.GetOutputPort())
 
-    values = np.linspace(density_min, density_max, 10)
+    #Create 10 evenly spaced values for the lines.
+    values = np.linspace(density_min, density_max, 10) 
     for contour_id, value in enumerate(values):
         contour.SetValue(contour_id, value)
     contour.Update()
@@ -82,8 +82,10 @@ def add_density_contours(renderer, density_slice, density_min, density_max):
 
 
 def show_slice(pressure_grid, density_grid):
-    '''Show the bounding box, pressure slice, and density contours.'''
-    #The slice is placed halfway through the data set so it intersects it.
+    '''
+    Show the bounding box, pressure slice, and density contours
+    '''
+    #the slice is placed halfway through the data set so it intersects it
     bounds = pressure_grid.GetBounds()
     x_position = (bounds[0] + bounds[1]) / 2
 
@@ -98,7 +100,7 @@ def show_slice(pressure_grid, density_grid):
     density_min = float(np.min(density_values))
     density_max = float(np.max(density_values))
 
-    #Color the slice using the pressure values and the viridis color map.
+    #color the slice using the pressure values and the viridis color map
     pressure_mapper = vtk.vtkPolyDataMapper()
     pressure_mapper.SetInputConnection(pressure_slice.GetOutputPort())
     pressure_mapper.SetLookupTable(make_viridis_table())
@@ -107,7 +109,7 @@ def show_slice(pressure_grid, density_grid):
     pressure_actor = vtk.vtkActor()
     pressure_actor.SetMapper(pressure_mapper)
 
-    #vtkOutlineFilter turns the data set's bounds into 12 visible lines.
+    #vtkOutlineFilter turns the data set's bounds into 12 visible lines
     outline = vtk.vtkOutlineFilter()
     outline.SetInputData(pressure_grid)
     outline_mapper = vtk.vtkPolyDataMapper()
@@ -117,7 +119,7 @@ def show_slice(pressure_grid, density_grid):
     outline_actor.GetProperty().SetColor(0.9, 0.9, 0.9)
     outline_actor.GetProperty().SetLineWidth(2)
 
-    #Show the data set surface behind the slice.
+    #show the data set surface behind the slice
     surface_mapper = vtk.vtkDataSetMapper()
     surface_mapper.SetInputData(pressure_grid)
     surface_mapper.ScalarVisibilityOff()
@@ -126,7 +128,7 @@ def show_slice(pressure_grid, density_grid):
     surface_actor.GetProperty().SetColor(0.55, 0.65, 0.75)
     surface_actor.GetProperty().SetOpacity(0.15)
 
-    #Add the previous MW.1 visualization together with the new slice.
+    #add the previous mw1 visualization together with the new slice
     renderer = vtk.vtkRenderer()
     renderer.SetBackground(0.1, 0.1, 0.1)
     renderer.AddActor(surface_actor)
@@ -134,7 +136,7 @@ def show_slice(pressure_grid, density_grid):
     renderer.AddActor(pressure_actor)
     add_density_contours(renderer, density_slice, density_min, density_max)
 
-    #The scalar bar explains the pressure colors on the slice.
+    #the scalar bar explains the pressure colors on the slice
     scalar_bar = vtk.vtkScalarBarActor()
     scalar_bar.SetLookupTable(pressure_mapper.GetLookupTable())
     scalar_bar.SetTitle("Pressure")
@@ -154,7 +156,9 @@ def show_slice(pressure_grid, density_grid):
 
 
 def main(dataset="train"):
-    '''Run MW.2.1 and MW.2.2 for the train or car dataset.'''
+    '''
+    Run MW.2.1 and MW.2.2 for the train or car dataset
+    '''
     pressure_file, density_file = mw1.get_file_paths(dataset)
     pressure_grid = mw1.read_vtu(pressure_file)
     density_grid = mw1.read_vtu(density_file)
