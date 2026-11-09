@@ -3,6 +3,7 @@ import vtk
 import matplotlib as mpl
 
 import mw1
+import mw2_3
 
 
 def make_viridis_table():
@@ -135,6 +136,7 @@ def show_slice(pressure_grid, density_grid):
     renderer.AddActor(outline_actor)
     renderer.AddActor(pressure_actor)
     add_density_contours(renderer, density_slice, density_min, density_max)
+    mw2_3.add_slice_feature_markers(renderer, pressure_grid, density_grid, x_position)   # ← 2.3: add min/max markers for pressure and density
 
     #the scalar bar explains the pressure colors on the slice
     scalar_bar = vtk.vtkScalarBarActor()
