@@ -4,3 +4,7 @@ VIS_2026_WS_Data/**/*.vtu
 # Python bytecode and local caches.
 __pycache__/
 *.py[cod]
+
+# AI Context files
+AGENTS.md
+CLAUDE.md
