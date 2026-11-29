@@ -8,3 +8,9 @@ __pycache__/
 # AI Context files
 AGENTS.md
 CLAUDE.md
+
+# Sangyun's folder
+sangyun_note/*
+
+# Local Python virtual environment.
+.venv/
