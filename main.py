@@ -3,6 +3,7 @@ import tkinter as tk
 import mw1
 import mw2
 import mw3_2
+import mw3_1
 
 window = tk.Tk()
 window.title("Visual Data Analysis")
@@ -29,6 +30,18 @@ tk.Button(
     window,
     text="Run MW.2 - Car",
     command=lambda: mw2.main("car"),
+).pack(padx=30, pady=10)
+
+tk.Button(
+    window,
+    text="Run MW.3.1 - Train",
+    command=lambda: mw3_1.main("train"),
+).pack(padx=30, pady=10)
+
+tk.Button(
+    window,
+    text="Run MW.3.1 - Car",
+    command=lambda: mw3_1.main("car"),
 ).pack(padx=30, pady=10)
 
 tk.Button(
