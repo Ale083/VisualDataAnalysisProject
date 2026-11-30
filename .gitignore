@@ -14,3 +14,8 @@ sangyun_note/*
 
 # Local Python virtual environment.
 .venv/
+
+# Local study/example files and VTK sample data (not part of the project).
+*.vti
+Study-MW1.py
+loadDataVTKExample.py
