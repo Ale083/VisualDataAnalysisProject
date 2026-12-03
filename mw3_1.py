@@ -4,17 +4,41 @@ from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 import mw1
 import mw2_3
+import mw3_2  #only to read the interesting isovalues (ISOVALUE), nothing is changed there
 
 # Percentiles of the density that are used as STARTING values for the 3 isosurfaces.
 # They are only a first guess. Use explore() to find really interesting values.
 START_PERCENTILES = (1.0, 5.0, 99.0)
 
-# After exploring, write the 3 values you picked here, e.g. {"car": [1.27, 1.30, 1.36], "train": [...]}
-# If a dataset is None, the starting percentiles above are used.
-CHOSEN_VALUES = {"car": None, "train": None}
-
 # blue = low density, green = middle, red = high density
 ISO_COLORS = [(0.2, 0.4, 1.0), (0.2, 0.8, 0.4), (1.0, 0.2, 0.2)]
+
+# The 3 interesting isovalues are the SAME as the presets of MW.3.2 (keys 6 / 5 / 7 there),
+# computed in the same way, so both tasks always use identical values:
+#   low  : density.min() + 5% of the density range
+#          -> small surface around the lowest density = air is accelerated around an edge
+#   wrap : mw3_2.ISOVALUE (car 1.29, train 0.99), close to the median density
+#          -> one skin that wraps the whole vehicle and shows the wake behind it
+#   high : density at the point of maximum pressure
+#          -> air hits the front and is compressed = stagnation zone
+# The flow goes in +x direction (front of the vehicle = small x).
+# Resulting values: car   low 1.2627  wrap 1.2900  high 1.3005
+#                   train low 0.9441  wrap 0.9900  high 1.0213
+# Each entry: preset name -> (short name, meaning, opacity). The big wrap surface is more
+# transparent, otherwise it hides the other two.
+ISO_MEANINGS = {
+    "car": {
+        "low": ("Low", "acceleration zone (front wheel arch / bumper corner)", 0.8),
+        "wrap": ("Wrap", "flow around the whole car + wake", 0.2),
+        "high": ("High", "stagnation zone (front bumper)", 0.8),
+    },
+    "train": {
+        "low": ("Low", "acceleration zone (upper edge of the nose)", 0.8),
+        "wrap": ("Wrap", "flow around the whole train + wake", 0.2),
+        "high": ("High", "stagnation zone (tip of the nose)", 0.8),
+    },
+}
+PRESET_ORDER = ("low", "wrap", "high")  #same color order: blue, green, red
 
 
 def load_density_grid(dataset):
@@ -48,13 +72,30 @@ def print_density_percentiles(values):
         print(f"  {percentile:5.1f}% of the points are below {result:.6f}")
 
 
+def compute_presets(values, dataset):
+    '''
+    The 3 interesting isovalues, computed exactly like the presets in mw3_2.build_scene.
+    The "high" value needs the pressure (density at the point of maximum pressure).
+    '''
+    pressure_file, _ = mw1.get_file_paths(dataset)
+    pressure_grid = mw1.read_vtu(pressure_file)
+    pressure = vtk_to_numpy(pressure_grid.GetPointData().GetArray("pressure"))
+    if len(pressure) != len(values):
+        raise RuntimeError("Pressure and density grids do not have the same points")
+    return {
+        "low": float(values.min() + 0.05 * (values.max() - values.min())),
+        "wrap": float(mw3_2.ISOVALUE[dataset]),
+        "high": float(values[pressure.argmax()]),
+    }
+
+
 def pick_values(values, dataset):
     '''
-    Use the chosen isovalues if they were written into CHOSEN_VALUES, else the starting percentiles.
+    The 3 isovalues (same as MW.3.2) with their name, meaning and opacity.
+    Returns a list of (value, name, meaning, opacity) in the order low, wrap, high.
     '''
-    if CHOSEN_VALUES.get(dataset) is not None:
-        return [float(value) for value in CHOSEN_VALUES[dataset]]
-    return [float(value) for value in np.percentile(values, START_PERCENTILES)]
+    presets = compute_presets(values, dataset)
+    return [(presets[key],) + ISO_MEANINGS[dataset][key] for key in PRESET_ORDER]
 
 
 def make_contour(grid, value):
@@ -69,6 +110,22 @@ def make_contour(grid, value):
     contour.UseScalarTreeOn()
     contour.Update()
     return contour
+
+
+def crop_to_vehicle(contour, dataset):
+    '''
+    Keep only the part of the isosurface inside the area around the vehicle (same box as MW.3.2).
+    On the car a few thin strips along the floor run to the end of the huge domain;
+    without cropping the camera zooms out so far that the car is tiny.
+    '''
+    box = vtk.vtkBox()
+    box.SetBounds(*mw3_2.REGION[dataset])
+    clip = vtk.vtkClipPolyData()
+    clip.SetInputConnection(contour.GetOutputPort())
+    clip.SetClipFunction(box)
+    clip.InsideOutOn()  #keep what is INSIDE the box
+    clip.Update()
+    return clip
 
 
 def make_isosurface_actor(contour, color, opacity):
@@ -140,26 +197,151 @@ def make_object_actor(grid):
     return actor
 
 
-def build_scene(grid, iso_values):
+def find_label_point(contour):
     '''
-    MW.3.1: car/train surface + one isosurface for every density value + legend.
+    Point where the label of an isosurface points to.
+    Take the biggest connected piece of the surface and use its surface point closest to its center,
+    so the label arrow really ends ON the surface.
+    '''
+    connectivity = vtk.vtkPolyDataConnectivityFilter()
+    connectivity.SetInputConnection(contour.GetOutputPort())
+    connectivity.SetExtractionModeToLargestRegion()
+    clean = vtk.vtkCleanPolyData()  #removes the points that are not used by the largest piece
+    clean.SetInputConnection(connectivity.GetOutputPort())
+    clean.Update()
+    points = vtk_to_numpy(clean.GetOutput().GetPoints().GetData())
+    center = points.mean(axis=0)
+    return points[np.argmin(np.linalg.norm(points - center, axis=1))]
+
+
+# Where the label text is placed relative to the point it points to (pixels: right, up).
+# Different directions for low / wrap / high, so the labels do not overlap.
+LABEL_OFFSETS = [(-100, 170), (150, 150), (-40, -170)]
+
+
+def make_label(text, position, color, offset):
+    '''
+    Text box with an arrow that points to a 3D position.
+    '''
+    caption = vtk.vtkCaptionActor2D()
+    caption.SetCaption(text)
+    caption.SetAttachmentPoint(*position)
+    caption.SetPosition(*offset)
+    caption.BorderOn()
+    caption.LeaderOn()
+    caption.ThreeDimensionalLeaderOff()  #flat 2D arrow, always visible
+    caption.SetLeaderGlyphSize(0.015)
+    caption.GetTextActor().SetTextScaleModeToNone()  #fixed font size instead of filling the box
+    caption.GetCaptionTextProperty().SetColor(color)
+    caption.GetCaptionTextProperty().SetFontSize(15)
+    caption.GetCaptionTextProperty().BoldOn()
+    caption.GetCaptionTextProperty().ShadowOff()
+    caption.GetCaptionTextProperty().ItalicOff()
+    caption.GetProperty().SetColor(color)  #color of the arrow and the border
+    caption.GetProperty().SetLineWidth(2)
+    caption.SetWidth(0.13)
+    caption.SetHeight(0.04)
+    return caption
+
+
+def make_flow_arrow(grid):
+    '''
+    White arrow above the front of the car/train that shows the flow direction (+x).
+    '''
+    object_bounds = make_object_actor(grid).GetMapper().GetInput().GetBounds()
+    height = object_bounds[5] - object_bounds[4]
+    length = min(0.3 * (object_bounds[1] - object_bounds[0]), 2.0 * height)  #train is very long
+    start = (object_bounds[0],
+             0.5 * (object_bounds[2] + object_bounds[3]),
+             object_bounds[5] + 0.6 * height)
+
+    arrow = vtk.vtkArrowSource()
+    transform = vtk.vtkTransform()
+    transform.Translate(start)
+    transform.Scale(length, length, length)  #vtkArrowSource points in +x with length 1
+    transform_filter = vtk.vtkTransformPolyDataFilter()
+    transform_filter.SetInputConnection(arrow.GetOutputPort())
+    transform_filter.SetTransform(transform)
+
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputConnection(transform_filter.GetOutputPort())
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    actor.GetProperty().SetColor(1, 1, 1)
+
+    label = vtk.vtkBillboardTextActor3D()
+    label.SetInput("flow direction")
+    label.SetPosition(start[0], start[1], start[2] + 0.4 * length)
+    label.GetTextProperty().SetFontSize(16)
+    label.GetTextProperty().SetColor(1, 1, 1)
+    return actor, label
+
+
+def make_title(text):
+    title = vtk.vtkTextActor()
+    title.SetInput(text)
+    title.GetTextProperty().SetFontSize(20)
+    title.GetTextProperty().BoldOn()
+    title.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+    title.GetPositionCoordinate().SetValue(0.01, 0.95)
+    return title
+
+
+# The car data is only one half of the car (y >= 0, y = 0 is the middle plane). The low-density
+# surface lies on the OUTER side (y ~ 860), so for the car we look from +y instead of -y,
+# otherwise the car hides it. Focal point and distance stay the same as in MW.3.2.
+CAMERA_DIRECTION = {"car": (-0.6, 1.0, 0.5)}
+
+
+def set_camera(renderer, dataset):
+    '''
+    Same view as MW.3.2: from the side of the vehicle, slightly from above and the front.
+    '''
+    setup = mw3_2.CAMERA[dataset]
+    focal = np.array(setup["focal"])
+    direction = np.array(CAMERA_DIRECTION.get(dataset, setup["direction"]), dtype=float)
+    direction /= np.linalg.norm(direction)
+    camera = renderer.GetActiveCamera()
+    camera.SetFocalPoint(*focal)
+    camera.SetPosition(*(focal + setup["distance"] * direction))
+    camera.SetViewUp(0.0, 0.0, 1.0)
+    renderer.ResetCameraClippingRange()
+
+
+def build_scene(grid, iso_settings, dataset):
+    '''
+    MW.3.1: car/train surface + one isosurface for every density value.
+    Every isosurface gets a label arrow that says what it shows, plus a legend and a flow arrow.
     '''
     renderer = vtk.vtkRenderer()
     renderer.SetBackground(0.1, 0.1, 0.1)
     renderer.AddActor(make_object_actor(grid))
 
     legend_entries = []
-    for index, value in enumerate(iso_values):
+    for index, (value, name, meaning, opacity) in enumerate(iso_settings):
         color = ISO_COLORS[index % len(ISO_COLORS)]
-        contour = make_contour(grid, value)
-        triangles = contour.GetOutput().GetNumberOfCells()
-        print(f"Isosurface density = {value:.6f}: {triangles} triangles")
+        surface = crop_to_vehicle(make_contour(grid, value), dataset)
+        triangles = surface.GetOutput().GetNumberOfCells()
+        print(f"{name:6s} density = {value:.4f}: {meaning} ({triangles} triangles)")
         if triangles == 0:
             print("  -> empty, no point has this value. Choose another value.")
-        renderer.AddActor(make_isosurface_actor(contour, color, 0.55))
-        legend_entries.append((f"density = {value:.5f}", color))
+            continue
+        renderer.AddActor(make_isosurface_actor(surface, color, opacity))
+        offset = LABEL_OFFSETS[index % len(LABEL_OFFSETS)]
+        renderer.AddViewProp(make_label(f"{name} {value:.4f}", find_label_point(surface), color, offset))
+        legend_entries.append((f"{name} {value:.4f}: {meaning}", color))
 
-    renderer.AddViewProp(mw2_3.make_legend(legend_entries))
+    legend_entries.append((f"gray: {dataset} surface", (0.75, 0.75, 0.8)))
+    legend = mw2_3.make_legend(legend_entries)
+    legend.GetPositionCoordinate().SetValue(0.01, 0.74)
+    legend.GetPosition2Coordinate().SetValue(0.47, 0.18)
+    renderer.AddViewProp(legend)
+
+    arrow, arrow_label = make_flow_arrow(grid)
+    renderer.AddActor(arrow)
+    renderer.AddViewProp(arrow_label)
+    renderer.AddViewProp(make_title(f"MW.3.1 Density isosurfaces - {dataset}"))
+    set_camera(renderer, dataset)
     return renderer
 
 
@@ -177,7 +359,8 @@ def show(renderer, title):
 
     interactor = vtk.vtkRenderWindowInteractor()
     interactor.SetRenderWindow(window)
-    renderer.ResetCamera()
+    interactor.SetInteractorStyle(vtk.vtkInteractorStyleTrackballCamera())
+    #camera was already set in build_scene (same view as MW.3.2), so no ResetCamera here
     window.Render()
     interactor.Start()
 
@@ -254,10 +437,11 @@ def main(dataset="car"):
     values = get_density_array(grid)
     print_density_percentiles(values)
 
-    iso_values = pick_values(values, dataset)
-    print(f"\nIsovalues used: {[round(value, 6) for value in iso_values]}")
+    iso_settings = pick_values(values, dataset)
+    print("\nIsosurfaces")
+    print("-" * 20)
 
-    renderer = build_scene(grid, iso_values)
+    renderer = build_scene(grid, iso_settings, dataset)
     show(renderer, f"MW.3.1 - Density isosurfaces ({dataset})")
 
 
