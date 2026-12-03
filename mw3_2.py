@@ -3,7 +3,10 @@ from pathlib import Path
 import numpy as np
 import vtk
 from matplotlib import colormaps
-from vtk.util.numpy_support import vtk_to_numpy
+from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
+
+# Marker colors of the team: blue = min pressure, red = max pressure.
+from mw2_3 import PRESSURE_MAX_COLOR, PRESSURE_MIN_COLOR
 
 # MW.3.2 Colored isosurface, explorable like slide 5.31:
 # three orthogonal slices + one density isosurface, all colored by PRESSURE with
@@ -32,6 +35,7 @@ from vtk.util.numpy_support import vtk_to_numpy
 #           keys 1/2/3 = toggle slice x/y/z (hidden at start), 4 = toggle isosurface,
 #           o / p = isosurface more transparent / more opaque,
 #           c = toggle cropping to the area around the vehicle,
+#           z = toggle the cell view (cells the isosurface cuts near the extreme point),
 #           v = type an isovalue with the keyboard (Enter applies, Esc cancels),
 #           5 / 6 / 7 = jump to the presets wrap / low / high,
 #           r = color mapping: 2-98% window -> equalized -> min-max -> back,
@@ -65,6 +69,8 @@ CONTROLS_TEXT = "\n".join([
     "  4        isosurface on / off",
     "  o  p     isosurface opacity - / +",
     "  c        crop to the vehicle area on / off",
+    "  z        cell view (lower left) on / off",
+    "           (drag inside it to rotate it)",
     "  r        colors: window > equalized > min-max",
     "  f        color range from: surface / volume (fixed)",
     "close the window to quit (q / e are disabled)",
@@ -125,13 +131,22 @@ COLOR_WINDOW_PERCENT = (2.0, 98.0)
 
 # Which values the color range is taken from, switched with key 'f':
 #  surface : the isosurface (MW.3.2: "color range taken from the surface"). The
-#            slices use the same mapping; their values outside it are clamped.
+#            slices use the same mapping, except that slice values that do not
+#            occur on the surface at all are drawn grey (OUTSIDE_COLOR).
 #  volume  : all grid points inside the crop box - fixed while exploring, good for
 #            the slices, but the surface then uses only a few colors.
 # Neither depends on the slices, so turning a slice on / off or moving it never
 # changes any color. A range taken from all visible parts would shift with every
 # slice: on the car 51 % of slice x lies below the surface's pressure range.
 COLOR_SOURCES = ("surface", "volume")
+# Slice color for pressure outside the source's min..max. Clamping those values
+# to purple / yellow would be misleading: a high-pressure isosurface spans only a
+# narrow band, and a slice through the surrounding air would turn completely
+# purple (car, preset 7: 100 % of slice x), as if all of it had the lowest
+# pressure on the surface. Grey says "this pressure is not on the surface";
+# key 'f' (volume) colors the whole slice. Grey is not part of viridis, so it
+# cannot be read as a pressure value.
+OUTSIDE_COLOR = (0.6, 0.6, 0.6)
 COLOR_NODES = 33             # viridis is sampled at this many nodes (piecewise linear between)
 
 # Thresholds of the isovalue check panel (chosen for this program, derived from the
@@ -150,6 +165,17 @@ EXTENT_PERCENT = 1.0
 #    isovalue is below the ambient density, high side when above.
 MAX_EXTREME_DISTANCE = 0.01  # surface passes within 1 % of the vehicle length of the extreme point
 MAX_EXTREME_GAP = 0.03       # pressure on it reaches the global extreme within 3 % of the range
+#    ... and the feature is resolved by the grid: the isosurface piece at the extreme
+#    point cuts through at least this many cells (about 6 x 6 x 6). A piece of a few
+#    cells shows one grid point, not a region of high / low pressure.
+MIN_FEATURE_CELLS = 200
+
+# Cell view (inset, lower left of the data view): the cells around the extreme point
+# of the current side that the isosurface cuts through. Only the cells within
+# +-ZOOM_HALF x vehicle length of that point are handled, so updating it while the
+# slider is dragged takes ~0.01-0.03 s (train and car).
+ZOOM_HALF = 0.05
+CELL_VIEWPORT = (0.0, 0.0, 0.30, 0.42)   # in window fractions, inside the data view
 
 FILES = {
     ("train", "pressure"): DATA_DIR / "Train_ICE" / "train_ICE_pressure.vtu",
@@ -223,6 +249,12 @@ def set_viridis_nodes(color_function, node_values):
         red, green, blue, _ = viridis(position)
         color_function.AddRGBPoint(float(value), red, green, blue)
     return node_values, positions
+
+
+def viridis_rgb(position):
+    '''Viridis color (red, green, blue) at position 0 (purple) .. 1 (yellow) (MW.3.2).'''
+    red, green, blue, _ = colormaps["viridis"](position)
+    return red, green, blue
 
 
 def make_viridis_function():
@@ -347,7 +379,7 @@ def check_lines(checks):
     return [("  [ok] " if ok else "  [NO] ") + text for ok, text in checks]
 
 
-def measure_surface(surface, dataset, isovalue, density_range, ambient, extremes):
+def measure_surface(surface, dataset, isovalue, density_range, ambient, extremes, piece_cells):
     '''Check an isosurface against criteria A (wraps the vehicle) and B (marks an extreme); return lines, verdict, passed.'''
     # Same rules for train and car; only the vehicle extent (VEHICLE_X) differs.
     inside_range = density_range[0] < isovalue < density_range[1]
@@ -408,6 +440,9 @@ def measure_surface(surface, dataset, isovalue, density_range, ambient, extremes
         (gap <= MAX_EXTREME_GAP * extremes["range"],
          "%s p on it %.6g, global %.6g" % ("min" if side == "low" else "max", reached, extreme_value)
          + "\n       gap %.2f%% of p range (<= %.0f%%)" % (100 * gap / extremes["range"], 100 * MAX_EXTREME_GAP)),
+        # piece_cells comes from the cell view: cells of the piece at the extreme point
+        (piece_cells >= MIN_FEATURE_CELLS,
+         "resolved: piece at the point cuts %d cells (>= %d)" % (piece_cells, MIN_FEATURE_CELLS)),
     ]
     passed_b = all(ok for ok, _ in checks_b)
 
@@ -423,6 +458,89 @@ def measure_surface(surface, dataset, isovalue, density_range, ambient, extremes
              "A wraps the vehicle: " + ("pass" if passed_a else "fail")] + check_lines(checks_a)
     lines += ["B marks the %s extreme: " % side + ("pass" if passed_b else "fail")] + check_lines(checks_b[1:])
     return lines, verdict, passed_a or passed_b
+
+
+def make_cell_zoom(grid, focus, half):
+    '''Cut the cells around `focus` out of the grid and wire the pipeline that finds the cells an isosurface cuts.'''
+    # Which cells does the isosurface density == c pass through? Exactly those whose
+    # corner densities lie on both sides of c (min < c < max): marching cubes puts
+    # triangles only into such cells. min / max per cell are computed once with
+    # numpy; per isovalue only one comparison per cell is needed.
+    box = vtk.vtkBox()
+    box.SetBounds(focus[0] - half, focus[0] + half, focus[1] - half, focus[1] + half,
+                  focus[2] - half, focus[2] + half)
+    extract = vtk.vtkExtractGeometry()          # cells inside the box (+ the ones on its border)
+    extract.SetInputData(grid)
+    extract.SetImplicitFunction(box)
+    extract.ExtractInsideOn()
+    extract.ExtractBoundaryCellsOn()
+    extract.Update()
+    sub_grid = vtk.vtkUnstructuredGrid()
+    sub_grid.ShallowCopy(extract.GetOutput())
+
+    density = vtk_to_numpy(sub_grid.GetPointData().GetArray("density"))
+    # Cells are stored as one flat list of point ids (connectivity) plus the start of
+    # each cell in it (offsets); reduceat takes min / max over each cell's slice.
+    connectivity = vtk_to_numpy(sub_grid.GetCells().GetConnectivityArray())
+    offsets = vtk_to_numpy(sub_grid.GetCells().GetOffsetsArray())
+    cell_min = np.minimum.reduceat(density[connectivity], offsets[:-1])
+    cell_max = np.maximum.reduceat(density[connectivity], offsets[:-1])
+
+    # Cell array "cut" (1 = cut by the isosurface); vtkThreshold keeps those cells.
+    cut = np.zeros(sub_grid.GetNumberOfCells(), dtype=np.uint8)
+    cut_array = numpy_to_vtk(cut, deep=0)       # shares memory with `cut`
+    cut_array.SetName("cut")
+    sub_grid.GetCellData().AddArray(cut_array)
+    threshold = vtk.vtkThreshold()
+    threshold.SetInputData(sub_grid)
+    threshold.SetInputArrayToProcess(0, 0, 0, vtk.vtkDataObject.FIELD_ASSOCIATION_CELLS, "cut")
+    threshold.SetLowerThreshold(0.5)
+    threshold.SetUpperThreshold(1.5)
+    # The piece at the extreme point: the connected cut cells closest to it.
+    piece = vtk.vtkConnectivityFilter()
+    piece.SetInputConnection(threshold.GetOutputPort())
+    piece.SetExtractionModeToClosestPointRegion()
+    piece.SetClosestPoint(*focus)
+    # The isosurface inside the box, colored like the main one.
+    contour = vtk.vtkContourFilter()
+    contour.SetInputData(sub_grid)
+    return {"focus": focus, "half": half, "sub_grid": sub_grid, "cell_min": cell_min,
+            "cell_max": cell_max, "cut": cut, "cut_array": cut_array, "threshold": threshold,
+            "piece": piece, "contour": contour}
+
+
+def update_cell_zoom(zoom, isovalue):
+    '''Mark the cells cut by the isosurface at `isovalue`; return (cut cells in the box, cells of the piece).'''
+    zoom["cut"][:] = (zoom["cell_min"] < isovalue) & (zoom["cell_max"] > isovalue)
+    zoom["cut_array"].Modified()                 # numpy changed the memory; tell VTK
+    zoom["contour"].SetValue(0, float(isovalue))
+    zoom["piece"].Update()
+    zoom["contour"].Update()
+    return int(zoom["cut"].sum()), zoom["piece"].GetOutput().GetNumberOfCells()
+
+
+def resolve_feature_isovalue(zoom, start, direction, step, extreme_value, pressure_range):
+    '''Move a low / high preset toward the ambient density until its piece spans MIN_FEATURE_CELLS cells.'''
+    # The density AT the extreme point gives a surface through that point, but there
+    # it may be a blob of only a few cells (train, max pressure: 38 cells). Stepping
+    # toward the ambient density makes the blob larger; the pressure on it drifts away
+    # from the extreme, so stop before check B's gap limit is exceeded.
+    best = start
+    isovalue = start
+    for _ in range(200):
+        _, piece_cells = update_cell_zoom(zoom, isovalue)
+        surface_pressure = zoom["contour"].GetOutput().GetPointData().GetArray("pressure")
+        if surface_pressure is None or surface_pressure.GetNumberOfTuples() == 0:
+            break
+        values = vtk_to_numpy(surface_pressure)
+        reached = values.max() if direction < 0 else values.min()
+        if abs(reached - extreme_value) > MAX_EXTREME_GAP * pressure_range:
+            break
+        best = isovalue
+        if piece_cells >= MIN_FEATURE_CELLS:
+            break
+        isovalue += direction * step
+    return float(best)
 
 
 def add_slider_tick(renderer, value, value_range, position, label=None, color=(1.0, 0.2, 0.7)):
@@ -480,6 +598,10 @@ def build_scene(dataset, isovalue=None):
     # Color range: from the isosurface or from the cropped volume (COLOR_SOURCES),
     # never from the slices. The slices share the lookup table.
     lookup_table = make_viridis_function()
+    # The slices get their own copy of the same viridis nodes, plus grey outside
+    # the source's min..max (OUTSIDE_COLOR); the surface and the color bar use
+    # lookup_table.
+    slice_lookup_table = make_viridis_function()
     # mode / source = current color mode and range source; nodes / values = last
     # node placement and the values it was computed from (for printout / panel);
     # volume_cache = (crop bounds, pressure of the grid points inside them).
@@ -514,6 +636,13 @@ def build_scene(dataset, isovalue=None):
     panel = vtk.vtkRenderer()
     panel.SetLayer(1)
     panel.InteractiveOff()
+    # Cell view: a third renderer in the lower left corner of the data view, with its
+    # own camera (drag inside it to rotate it). Added to the window right after the
+    # data renderer, so it is drawn on top of that corner.
+    cell_view = vtk.vtkRenderer()
+    cell_view.SetViewport(*CELL_VIEWPORT)
+    cell_view.SetBackground(0.04, 0.04, 0.06)
+    cell_view.SetUseDepthPeeling(1)
 
     # --- isosurface: density == isovalue, pressure interpolated onto it ---
     # 3D marching cubes (slides 5.30 ff.). vtkMarchingCubes only accepts regular
@@ -581,9 +710,31 @@ def build_scene(dataset, isovalue=None):
             node_values = np.linspace(low, high, COLOR_NODES)
         nodes = set_viridis_nodes(lookup_table, node_values)
         if nodes is not None:
+            set_slice_nodes(node_values, values)
             color_state["nodes"], color_state["values"] = nodes, values
             color_state["used_source"] = used_source
             scalar_bar.SetTitle(title)
+
+    def set_slice_nodes(node_values, values):
+        '''Copy the viridis nodes to the slice colors and add grey outside the source's min..max.'''
+        set_viridis_nodes(slice_lookup_table, node_values)
+        data_min, data_max = float(values.min()), float(values.max())
+        # A tiny step past each data end: a color transfer function interpolates
+        # between nodes, so end color at the data end + grey right after it gives a
+        # sharp edge instead of a purple-to-grey blend. Between the data end and a
+        # window end the end color stays (clamped, as on the surface).
+        step = 1e-6 * max(data_max - data_min, abs(data_max), 1e-12)
+        first = viridis_rgb(0.0)
+        last = viridis_rgb(1.0)
+        slice_lookup_table.AddRGBPoint(data_min, *first)
+        slice_lookup_table.AddRGBPoint(data_min - step, *OUTSIDE_COLOR)
+        slice_lookup_table.AddRGBPoint(data_max, *last)
+        slice_lookup_table.AddRGBPoint(data_max + step, *OUTSIDE_COLOR)
+
+    def outside_share(values):
+        '''Percent of slice values outside the source's min..max (drawn grey).'''
+        source_values = color_state["values"]
+        return 100.0 * np.mean((values < source_values.min()) | (values > source_values.max()))
 
     def clamped_share(values):
         '''Percent of values outside the current color range (drawn in the end colors).'''
@@ -605,9 +756,11 @@ def build_scene(dataset, isovalue=None):
             if slice_actors[axis].GetVisibility():
                 slice_values = pressure_of(slice_clips[axis])
                 if slice_values is not None:
-                    slice_notes.append("%s %.0f%%" % (axis, clamped_share(slice_values)))
+                    slice_notes.append("%s %.0f%%" % (axis, outside_share(slice_values)))
         if slice_notes:
-            line += "   slice " + "  ".join(slice_notes)
+            # Grey = slice pressure outside the source's min..max (OUTSIDE_COLOR);
+            # key f (volume range) colors the whole slice.
+            line += "   grey: slice " + "  ".join(slice_notes)
         return line
 
     def color_usage_line():
@@ -639,7 +792,7 @@ def build_scene(dataset, isovalue=None):
         slice_clip.SetInputConnection(cutter.GetOutputPort())
         slice_clip.SetClipFunction(crop_box)
         slice_clip.InsideOutOn()
-        actor = make_colored_actor(slice_clip.GetOutputPort(), lookup_table, shaded=False)
+        actor = make_colored_actor(slice_clip.GetOutputPort(), slice_lookup_table, shaded=False)
         actor.SetVisibility(False)   # off at start; keys 1/2/3 show them
         renderer.AddActor(actor)
         slice_planes[axis] = plane
@@ -670,6 +823,7 @@ def build_scene(dataset, isovalue=None):
     renderer.SetOcclusionRatio(0.1)
     window.SetNumberOfLayers(2)
     window.AddRenderer(renderer)
+    window.AddRenderer(cell_view)
     window.AddRenderer(panel_background)
     window.AddRenderer(panel)
     window.SetSize(*WINDOW_SIZE)
@@ -701,17 +855,33 @@ def build_scene(dataset, isovalue=None):
             window.Render()
         return move_slice
 
-    # Three preset isovalues (keys 5 / 6 / 7, pink ticks on the isovalue slider):
-    #  wrap : the "interesting value" - one skin that wraps the vehicle (checked by the panel)
-    #  low  : 5% of the density range above the minimum - small blob around the lowest density
-    #  high : density AT the point of maximum pressure - the surface passes through that
-    #         point, so the top of the color bar actually occurs on it
     density = vtk_to_numpy(grid.GetPointData().GetArray("density"))
     pressure_all = vtk_to_numpy(grid.GetPointData().GetArray("pressure"))
+    ambient = float(np.median(density))                       # density of the undisturbed air
+    extremes = find_pressure_extremes(grid)
+    vehicle_length = VEHICLE_X[dataset][1] - VEHICLE_X[dataset][0]
+    # One cell zoom per side: around the min-pressure point (isovalues below the
+    # ambient density) and around the max-pressure point (above it).
+    zooms = {side: make_cell_zoom(grid, extremes[side][0], ZOOM_HALF * vehicle_length)
+             for side in ("low", "high")}
+
+    # Three preset isovalues (keys 5 / 6 / 7, pink ticks on the isovalue slider):
+    #  wrap : the "interesting value" - one skin that wraps the vehicle (check A)
+    #  low  : starts 5% of the density range above the minimum - a blob around the
+    #         lowest pressure (check B)
+    #  high : starts at the density AT the point of maximum pressure - the surface
+    #         passes through that point, so the top of the color bar occurs on it
+    # low / high are then moved toward the ambient density until the blob spans
+    # MIN_FEATURE_CELLS cells (same rule for train and car, see resolve_feature_isovalue).
+    density_span = float(density.max() - density.min())
     presets = {
         "wrap": float(ISOVALUE[dataset]),
-        "low": float(density.min() + 0.05 * (density.max() - density.min())),
-        "high": float(density[pressure_all.argmax()]),
+        "low": resolve_feature_isovalue(
+            zooms["low"], float(density.min() + 0.05 * density_span), +1, 0.001 * density_span,
+            extremes["low"][1], extremes["range"]),
+        "high": resolve_feature_isovalue(
+            zooms["high"], float(density[pressure_all.argmax()]), -1, 0.001 * density_span,
+            extremes["high"][1], extremes["range"]),
     }
 
     # Slider range: 0.1%..99.9% quantile of the density (the extremes occur in a handful
@@ -727,7 +897,7 @@ def build_scene(dataset, isovalue=None):
     widgets = [
         add_slider(interactor, panel, "density isovalue  (pink ticks = presets 5 / 6 / 7)",
                    isovalue_range, isovalue, (slider_x, isovalue_slider_y), "%.4f", set_isovalue,
-                   on_release=lambda: print_status("slider released")),
+                   on_release=lambda: release_isovalue_slider()),
     ]
     for name, preset_value in presets.items():
         add_slider_tick(panel, preset_value, isovalue_range, (slider_x, isovalue_slider_y), label=name)
@@ -742,7 +912,8 @@ def build_scene(dataset, isovalue=None):
         ))
 
     # --- interaction state (keys, typing, messages) ---
-    state = {"cropped": True, "opacity": 1.0, "typing": False, "buffer": "", "message": ""}
+    state = {"cropped": True, "opacity": 1.0, "typing": False, "buffer": "", "message": "",
+             "cells": True}
 
     # --- control panel text: three blocks stacked from the top of the panel ---
     #  state    (white)          what is shown now, presets, messages / typing
@@ -805,16 +976,115 @@ def build_scene(dataset, isovalue=None):
 
     refresh_help_text()
 
-    # --- isovalue check (panel): the persona-based criteria, measured live ---
-    ambient = float(np.median(density))                       # density of the undisturbed air
-    density_range = (float(density.min()), float(density.max()))
-    extremes = find_pressure_extremes(grid)
+    # --- cell view (lower left): the cells the isosurface cuts around the extreme point ---
+    # Per side: all cut cells in the box (grey wireframe), the piece at the extreme
+    # point (white wireframe), the isosurface in the box (pressure colors, see-through)
+    # and the extreme point itself (sphere, team colors).
+    cell_actors = {}
+    cell_spheres = {}
+    for side, zoom in zooms.items():
+        cut_mapper = vtk.vtkDataSetMapper()
+        cut_mapper.SetInputConnection(zoom["threshold"].GetOutputPort())
+        cut_mapper.ScalarVisibilityOff()
+        cut_actor = vtk.vtkActor()
+        cut_actor.SetMapper(cut_mapper)
+        cut_actor.GetProperty().SetRepresentationToWireframe()
+        cut_actor.GetProperty().SetColor(0.45, 0.45, 0.5)
 
-    def refresh_check_panel():
+        piece_mapper = vtk.vtkDataSetMapper()
+        piece_mapper.SetInputConnection(zoom["piece"].GetOutputPort())
+        piece_mapper.ScalarVisibilityOff()
+        piece_actor = vtk.vtkActor()
+        piece_actor.SetMapper(piece_mapper)
+        piece_actor.GetProperty().SetRepresentationToWireframe()
+        piece_actor.GetProperty().SetColor(1.0, 1.0, 1.0)
+        piece_actor.GetProperty().SetLineWidth(1.5)
+
+        zoom_surface_actor = make_colored_actor(zoom["contour"].GetOutputPort(), lookup_table, shaded=True)
+        zoom_surface_actor.GetProperty().SetOpacity(0.5)
+
+        sphere = vtk.vtkSphereSource()
+        sphere.SetCenter(*zoom["focus"])
+        cell_spheres[side] = sphere        # radius set when the camera is framed
+        sphere.SetThetaResolution(24)
+        sphere.SetPhiResolution(24)
+        sphere_mapper = vtk.vtkPolyDataMapper()
+        sphere_mapper.SetInputConnection(sphere.GetOutputPort())
+        sphere_actor = vtk.vtkActor()
+        sphere_actor.SetMapper(sphere_mapper)
+        sphere_actor.GetProperty().SetColor(*(PRESSURE_MIN_COLOR if side == "low" else PRESSURE_MAX_COLOR))
+
+        cell_actors[side] = [cut_actor, piece_actor, zoom_surface_actor, sphere_actor]
+        for actor in cell_actors[side]:
+            cell_view.AddActor(actor)
+
+    cell_text = vtk.vtkTextActor()
+    cell_text.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+    cell_text.SetPosition(0.03, 0.97)
+    cell_text.GetTextProperty().SetVerticalJustificationToTop()
+    cell_text.GetTextProperty().SetFontFamilyToCourier()
+    cell_text.GetTextProperty().SetFontSize(12)
+    cell_text.GetTextProperty().SetColor(1.0, 1.0, 1.0)
+    # dark box behind the text, so it stays readable over the wireframe
+    cell_text.GetTextProperty().SetBackgroundColor(0.0, 0.0, 0.0)
+    cell_text.GetTextProperty().SetBackgroundOpacity(0.7)
+    cell_view.AddViewProp(cell_text)
+
+    # The cell view looks from the same direction as the data view at start.
+    cell_view.GetActiveCamera().SetFocalPoint(camera.GetFocalPoint())
+    cell_view.GetActiveCamera().SetPosition(camera.GetPosition())
+    cell_view.GetActiveCamera().SetViewUp(camera.GetViewUp())
+    cell_state = {"side": None, "cut": 0, "piece": 0}
+
+    def refresh_cell_view(reframe=False):
+        '''Recount the cut cells at the current isovalue; reframe the camera on the piece if asked.'''
+        isovalue = contour.GetValue(0)
+        side = "low" if isovalue < ambient else "high"
+        cut_cells, piece_cells = update_cell_zoom(zooms[side], isovalue)
+        for actor_side, actors in cell_actors.items():
+            for actor in actors:
+                actor.SetVisibility(actor_side == side)
+        if reframe or side != cell_state["side"]:
+            # Frame the piece (plus margin); not while dragging, so a rotated or zoomed
+            # cell view stays as the user left it until the slider is released.
+            piece_output = zooms[side]["piece"].GetOutput()
+            if piece_output.GetNumberOfCells() > 0:
+                bounds = list(piece_output.GetBounds())
+            else:
+                focus, half = zooms[side]["focus"], zooms[side]["half"]
+                bounds = [focus[0] - half, focus[0] + half, focus[1] - half,
+                          focus[1] + half, focus[2] - half, focus[2] + half]
+            cell_view.ResetCamera(bounds)
+            cell_view.GetActiveCamera().Zoom(1.2)
+            # Marker size follows the piece: 3 % of its diagonal, so it never hides
+            # a small piece.
+            diagonal = sum((bounds[2 * i + 1] - bounds[2 * i]) ** 2 for i in range(3)) ** 0.5
+            cell_spheres[side].SetRadius(0.03 * diagonal)
+        cell_state.update(side=side, cut=cut_cells, piece=piece_cells)
+        cell_text.SetInput("\n".join([
+            "CELLS cut by the isosurface",
+            "near the %s-pressure point (%s sphere)" % ("min" if side == "low" else "max",
+                                                         "blue" if side == "low" else "red"),
+            "in the box +-%.0f:  %d" % (zooms[side]["half"], cut_cells),
+            "piece at the point: %d  (>= %d)" % (piece_cells, MIN_FEATURE_CELLS),
+            "white = piece, grey = other cut cells",
+        ]))
+        return piece_cells
+
+    def cell_line():
+        '''One console line with the cell counts of the cell view.'''
+        return "cells     %s side: %d cut in box, piece at the extreme point %d (>= %d)" % (
+            cell_state["side"], cell_state["cut"], cell_state["piece"], MIN_FEATURE_CELLS)
+
+    # --- isovalue check (panel): the persona-based criteria, measured live ---
+    density_range = (float(density.min()), float(density.max()))
+
+    def refresh_check_panel(reframe=False):
         '''Measure the current isosurface (uncropped) and show the result, colored by verdict.'''
         contour.Update()
+        piece_cells = refresh_cell_view(reframe)
         lines, _, passed = measure_surface(contour.GetOutput(), dataset, contour.GetValue(0),
-                                           density_range, ambient, extremes)
+                                           density_range, ambient, extremes, piece_cells)
         check_state["lines"] = lines
         check_text.SetInput("\n".join(lines))
         # light green = A or B passed, salmon = neither
@@ -829,9 +1099,16 @@ def build_scene(dataset, isovalue=None):
             print(line)
         print(color_range_line())
         print(color_usage_line())
+        print(cell_line())
 
-    refresh_check_panel()
+    refresh_check_panel(reframe=True)
     print_status("start")
+
+    def release_isovalue_slider():
+        '''Isovalue slider released: reframe the cell view on the new piece, print the status.'''
+        refresh_cell_view(reframe=True)
+        window.Render()
+        print_status("slider released")
 
     def apply_typed_isovalue(text, reason="typed isovalue"):
         '''Use a typed isovalue: move the slider knob, contour, recolor, print the check.'''
@@ -851,11 +1128,11 @@ def build_scene(dataset, isovalue=None):
         state["message"] = "applied %.6f -> %d triangles%s" % (
             value, triangles,
             "" if low <= value <= high else "  (outside slider range %.4f..%.4f)" % (low, high))
-        refresh_check_panel()
+        refresh_check_panel(reframe=True)
         print_status("%s, %s" % (reason, state["message"]))
 
     def on_key(caller, event):
-        '''Handle all keys: typing (v), presets (5/6/7), color range (f) and mode (r), toggles (1-4), opacity (o/p), crop (c).'''
+        '''Handle all keys: typing (v), presets (5/6/7), color range (f) and mode (r), toggles (1-4), opacity (o/p), crop (c), cell view (z).'''
         key = caller.GetKeySym()
 
         # Typing mode: keys are collected into a number instead of triggering actions
@@ -904,6 +1181,15 @@ def build_scene(dataset, isovalue=None):
             color_state["mode"] = COLOR_MODES[next_index]
             update_color_range()
             print_status("color mode %s" % color_state["mode"])
+            refresh_help_text()
+            window.Render()
+            return
+
+        if key == "z":
+            # cell view on / off (Draw off = not rendered, Interactive off = no mouse)
+            state["cells"] = not state["cells"]
+            cell_view.SetDraw(state["cells"])
+            cell_view.SetInteractive(state["cells"])
             refresh_help_text()
             window.Render()
             return
