@@ -143,6 +143,36 @@ def make_sphere(position, radius, color):
     return actor
 
 
+def make_extremes_legend():
+    '''
+    Legend box for the four spheres of MW.1.2, so the colors can be read without the code.
+    '''
+    #a flat circle is the legend symbol for a sphere
+    circle = vtk.vtkRegularPolygonSource()
+    circle.SetNumberOfSides(32)
+    circle.SetRadius(0.5)
+    circle.Update()
+
+    entries = [
+        ("lowest pressure (small solid)", (0.1, 0.3, 1.0)),
+        ("highest pressure (small solid)", (1.0, 0.1, 0.1)),
+        ("lowest density (large see-through)", (0.1, 0.9, 0.2)),
+        ("highest density (large see-through)", (1.0, 0.6, 0.0)),
+    ]
+    legend = vtk.vtkLegendBoxActor()
+    legend.SetNumberOfEntries(len(entries))
+    for entry_id, (text, color) in enumerate(entries):
+        legend.SetEntry(entry_id, circle.GetOutput(), text, color)
+    legend.UseBackgroundOn()
+    legend.SetBackgroundColor(0.15, 0.15, 0.15)
+    #position in the lower left corner, as a fraction of the window
+    legend.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+    legend.GetPositionCoordinate().SetValue(0.01, 0.01)
+    legend.GetPosition2Coordinate().SetCoordinateSystemToNormalizedViewport()
+    legend.GetPosition2Coordinate().SetValue(0.32, 0.20)
+    return legend
+
+
 def show_overview(grid, pressure_min, pressure_max, density_min, density_max):
     '''
     Show visualization and extremes as requested in MW.1.2.
@@ -188,10 +218,17 @@ def show_overview(grid, pressure_min, pressure_max, density_min, density_max):
 
     #blue = low pressure; red = high pressure.
     #green = low density; orange = high density.
-    renderer.AddActor(make_sphere(pressure_min, sphere_radius, (0.1, 0.3, 1.0)))
-    renderer.AddActor(make_sphere(pressure_max, sphere_radius, (1.0, 0.1, 0.1)))
-    renderer.AddActor(make_sphere(density_min, sphere_radius, (0.1, 0.9, 0.2)))
-    renderer.AddActor(make_sphere(density_max, sphere_radius, (1.0, 0.6, 0.0)))
+    #Low pressure and low density are often at the SAME point (train: both at point
+    #5568), high pressure and high density close together. Same-size spheres would hide
+    #each other, so pressure = small solid sphere, density = larger see-through sphere
+    #around it (the same idea as the markers of MW.2.3).
+    renderer.AddActor(make_sphere(pressure_min, 0.5 * sphere_radius, (0.1, 0.3, 1.0)))
+    renderer.AddActor(make_sphere(pressure_max, 0.5 * sphere_radius, (1.0, 0.1, 0.1)))
+    for position, color in ((density_min, (0.1, 0.9, 0.2)), (density_max, (1.0, 0.6, 0.0))):
+        density_sphere = make_sphere(position, sphere_radius, color)
+        density_sphere.GetProperty().SetOpacity(0.35)
+        renderer.AddActor(density_sphere)
+    renderer.AddViewProp(make_extremes_legend())
 
     window = vtk.vtkRenderWindow()
     window.SetWindowName("MW.1.2")

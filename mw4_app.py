@@ -1,10 +1,15 @@
-# MW.3.2 colored isosurface - layer 3 of 3: USER INTERFACE (Qt).
+# MW.4 persona explorer - layer 3 of 3: USER INTERFACE (Qt).
+#
+# MW.4: the MW.3.2 colored isosurface, plus the variants and interaction the
+# persona questions need: presets that fly to the lowest / highest pressure, three
+# movable cuts, color scale choices, and the pressure profiles along the roof and
+# the underbody as a graph (click the graph to put the x cut there).
 #
 # Only the window and its controls live here. Every computation is a call into
-#   mw3_2_core   data + analysis  (load, presets, isovalue check)
-#   mw3_2_scene  VTK pipeline     (isosurface, cuts, colors, camera)
-# see mw3_2_core.py for the three layers. To understand what is drawn and how,
-# read mw3_2_scene.py; this file only decides WHEN to call it.
+#   mw4_analysis   data + analysis  (load, presets, isovalue check, body profiles)
+#   mw4_pipeline   VTK pipeline     (isosurface, cuts, colors, camera, profile lines)
+# see mw4_analysis.py for the three layers. To understand what is drawn and how,
+# read mw4_pipeline.py; this file only decides WHEN to call it.
 
 import html
 import os
@@ -26,27 +31,35 @@ from PySide6 import QtCore, QtWidgets  # noqa: E402
 # VTK's own Qt widget: a QWidget that owns a vtkRenderWindow and forwards Qt's mouse
 # and key events to a vtkRenderWindowInteractor. It picks PySide6 automatically.
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor  # noqa: E402
+# Matplotlib's Qt canvas: a QWidget that shows a Matplotlib figure. Imported after
+# PySide6, so Matplotlib uses the same Qt binding.
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg  # noqa: E402
+from matplotlib.figure import Figure  # noqa: E402
 
-from mw3_2_core import (  # noqa: E402
-    DATASET, analyze_dataset, check_isovalue, current_preset, load_density_grid_with_pressure,
-    preset_bounds,
+from mw4_analysis import (  # noqa: E402
+    DATASET, analyze_dataset, body_profiles, check_isovalue, current_preset,
+    load_density_grid_with_pressure, preset_bounds, profile_summary_lines,
 )
-from mw3_2_scene import (  # noqa: E402
-    COLOR_MODES, COLOR_SOURCES, REGION, SLICE_START, attach_to_render_window, build_scene,
-    color_detail_lines, cut_visible, frame_bounds, get_isovalue, set_cropped,
-    set_cut_position, set_cut_visible, set_isovalue, set_surface_opacity,
-    set_surface_visible, set_view, uncropped_surface, update_color_range,
+from mw4_pipeline import (  # noqa: E402
+    COLOR_MODES, COLOR_SOURCES, LABEL_FORMAT, PROFILE_COLORS, REGION, SLICE_START,
+    add_profiles, attach_to_render_window, build_scene, color_detail_lines, cut_feature_lines,
+    cut_visible, frame_bounds, get_isovalue, set_cropped, set_cut_isolines_visible,
+    set_cut_markers_visible, set_cut_position, set_cut_visible, set_isovalue, set_marker_axis,
+    set_profiles_visible, set_surface_opacity, set_surface_visible, set_view,
+    uncropped_surface, update_color_range,
 )
 
 # The window (the VTK engine is the course requirement; Qt is only the wrapping):
 #
 #   ┌──────────────────────────────────────┬───────────────────────┐
 #   │ QVTKRenderWindowInteractor           │ control panel (Qt)     │
-#   │  = vtkRenderWindow + one vtkRenderer │  How to read           │
-#   │    isosurface, 3 cuts, color bar     │  Surface: presets,     │
-#   │    (mouse: turn / zoom / move)       │    density, opacity    │
-#   │                                      │  Cuts x / y / z        │
-#   │                                      │  Colors, view, details │
+#   │  = vtkRenderWindow + 2 vtkRenderers  │  How to read           │
+#   │    isosurface, 3 cuts, color bar,    │  Surface: presets,     │
+#   │    profile lines (on top)            │    density, opacity    │
+#   │    (mouse: turn / zoom / move)       │  Pressure along body   │
+#   ├──────────────────────────────────────┤  Cuts x / y / z        │
+#   │ profile graph (Matplotlib in Qt)     │  Colors, view, details │
+#   │  pressure along roof and underbody   │                        │
 #   ├──────────────────────────────────────┴───────────────────────┤
 #   │ status bar: what just happened / "Drawing ..."                │
 #   └───────────────────────────────────────────────────────────────┘
@@ -61,12 +74,13 @@ from mw3_2_scene import (  # noqa: E402
 # Written as plain functions and closures (no classes), like the rest of the project.
 #
 # Needs PySide6:  pip install pyside6-essentials   (in the project's .venv)
-# Run from the repository root:  python main.py   (buttons "Run MW.3.2 - ...")
-#                            or  python mw3_2.py car
+# Run from the repository root:  python main.py   (buttons "Run MW.4 - ...")
+#                            or  python mw4_app.py car
 
 WINDOW_SIZE = (1600, 950)
 PANEL_WIDTH = 430            # pixels; the 3D view gets the rest
 DENSITY_STEPS = 1000         # a QSlider holds integers: 0..1000 is mapped onto the density range
+GRAPH_HEIGHT = 270           # pixels of the profile graph under the 3D view (start size)
 
 # Panel look: dark, with the viridis teal / yellow as accent colors so the controls
 # match the color map of the data.
@@ -95,13 +109,24 @@ QLabel#colorhelp { background: #26282b; border-left: 3px solid #21918c;
 QPushButton#small { padding: 2px 6px; font-size: 9pt; }
 QLabel#details { font-family: monospace; font-size: 9pt; background: #17181a;
                  border-radius: 4px; padding: 6px; }
+QSplitter::handle { background: #3c4043; }
 QStatusBar { background: #17181a; color: #bdc1c6; }
 """
 
 
 # Plain-language names shown in the panel and the status bar.
-PRESET_NAMES = {"wrap": "around the vehicle", "low": "lowest-pressure region",
-                "high": "highest-pressure region"}
+PRESET_NAMES = {"wrap": "around the vehicle", "low": "lowest-pressure point",
+                "high": "highest-pressure point"}
+
+# The "Highest pressure" button goes to ONE point, the maximum of the whole data set.
+# That point is not where most of the high pressure is: the large high-pressure
+# REGION is at the front, where the air hits the vehicle (stagnation). Measured on
+# the data: train max p in the gap between the two cars (x ~ 25300) vs region at
+# the nose tip; car max p on the side mirror vs region at the front bumper.
+HIGH_PRESSURE_PLACES = {
+    "train": {"point": "in the gap between the two cars", "region": "at the nose tip"},
+    "car": {"point": "on the side mirror", "region": "at the front bumper"},
+}
 COLOR_MODE_NAMES = {"window": "balanced (2-98 %)", "equalized": "equalized",
                     "minmax": "full range"}
 COLOR_SOURCE_NAMES = {"surface": "the surface", "volume": "the whole area"}
@@ -109,7 +134,7 @@ COLOR_SOURCE_NAMES = {"surface": "the surface", "volume": "the whole area"}
 # Plain-language help for the color settings, one entry per combination of
 # "Fit colors to" (source) and "Color scale" (mode). Shown under the two drop-down
 # lists and updated when either changes, so a general user can pick a setting by
-# what it is good for. Background: see COLOR_MODES / COLOR_SOURCES in mw3_2_scene.py.
+# what it is good for. Background: see COLOR_MODES / COLOR_SOURCES in mw4_pipeline.py.
 #   (source, mode): (name, what it does, good, watch out, use it when)
 COLOR_HELP = {
     ("surface", "minmax"): (
@@ -130,7 +155,7 @@ COLOR_HELP = {
         "of the lecture (slides 5.16-5.17).",
         "4 % of the surface is drawn in the end colors without detail, and the end numbers "
         "of the color bar are not the true lowest / highest pressure (see the details).",
-        "Normal viewing. This is the MW.3.2 result.",
+        "Normal viewing. Same color range as the MW.3.2 window.",
     ),
     ("surface", "equalized"): (
         "Equalized surface",
@@ -183,7 +208,7 @@ COLOR_SOURCE_TIPS = {
 
 
 def viridis_gradient_css():
-    '''CSS gradient of viridis for the color legend in the panel (MW.3.2).'''
+    '''CSS gradient of viridis for the color legend in the panel (MW.4).'''
     stops = []
     for position in np.linspace(0.0, 1.0, 9):
         red, green, blue, _ = colormaps["viridis"](position)
@@ -202,7 +227,7 @@ def make_float_slider(low, high, value):
 
 
 def build_window(dataset):
-    '''Build the Qt window around the VTK scene of MW.3.2; returns the QMainWindow (not shown yet).'''
+    '''Build the Qt window around the VTK scene of MW.4; returns the QMainWindow (not shown yet).'''
     # Layer 1: data and analysis. Layer 2: the VTK scene (see the files' headers).
     grid = load_density_grid_with_pressure(dataset)
     analysis = analyze_dataset(grid, dataset)
@@ -210,12 +235,15 @@ def build_window(dataset):
     isovalue_range = analysis["isovalue_range"]
     scene = build_scene(grid, dataset, presets["wrap"])
     color_state = scene["color_state"]          # mode / source chosen in the panel
+    # Pressure along the roof and the underbody, front to rear (graph + 3D lines).
+    profiles = body_profiles(grid, dataset)
+    add_profiles(scene, profiles)
 
     # Result of the isovalue check of the current surface (shown in the details).
     check_state = {"lines": [], "passed": False}
 
     def refresh_check():
-        '''Run the isovalue check (mw3_2_core) on the current, uncropped surface.'''
+        '''Run the isovalue check (mw4_analysis) on the current, uncropped surface.'''
         lines, passed = check_isovalue(analysis, uncropped_surface(scene), get_isovalue(scene))
         check_state.update(lines=lines, passed=passed)
 
@@ -227,7 +255,7 @@ def build_window(dataset):
 
     # ------------------------------------------------------------------ Qt window
     main_window = QtWidgets.QMainWindow()
-    main_window.setWindowTitle("MW.3.2 Air pressure around the %s" % dataset)
+    main_window.setWindowTitle("MW.4 Air pressure around the %s" % dataset)
     main_window.resize(*WINDOW_SIZE)
     main_window.setStyleSheet(STYLE_SHEET)
 
@@ -237,13 +265,27 @@ def build_window(dataset):
     central_layout.setSpacing(0)
     main_window.setCentralWidget(central)
 
-    # left: the VTK view. The widget owns the vtkRenderWindow; we add our renderer.
-    vtk_widget = QVTKRenderWindowInteractor(central)
+    # left: the VTK view on top, the profile graph below; the user can drag the
+    # border between them (QSplitter).
+    left = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+    central_layout.addWidget(left, stretch=1)
+
+    # The VTK widget owns the vtkRenderWindow; we add our renderers.
+    vtk_widget = QVTKRenderWindowInteractor(left)
     render_window = vtk_widget.GetRenderWindow()
     attach_to_render_window(scene, render_window)
     interactor = render_window.GetInteractor()
     interactor.SetInteractorStyle(vtk.vtkInteractorStyleTrackballCamera())
-    central_layout.addWidget(vtk_widget, stretch=1)
+    left.addWidget(vtk_widget)
+
+    # The profile graph: a Matplotlib figure inside a Qt widget.
+    figure = Figure(layout="constrained", facecolor="#1f2023")
+    axes = figure.add_subplot()
+    canvas = FigureCanvasQTAgg(figure)
+    canvas.setMinimumHeight(150)
+    left.addWidget(canvas)
+    left.setStretchFactor(0, 1)
+    left.setSizes([WINDOW_SIZE[1] - GRAPH_HEIGHT, GRAPH_HEIGHT])
 
     # VTK's default keys (3 = stereo, w = wireframe, q / e = quit, ...) would still
     # work inside the VTK widget; everything is in the panel now, so swallow them.
@@ -310,7 +352,12 @@ def build_window(dataset):
     preset_tips = {
         "wrap": "One surface wrapping the whole vehicle: pressure along the body, front to back.",
         "low": "A small surface around the point of LOWEST pressure; the camera flies there.",
-        "high": "A small surface around the point of HIGHEST pressure; the camera flies there.",
+        "high": ("Single POINT: the camera flies to the highest pressure of the whole data set (%s, p = %s).\n"
+                 "Region: the large high-pressure area is elsewhere, %s, where the air hits the "
+                 "vehicle. 'Whole vehicle' shows it." % (
+                     HIGH_PRESSURE_PLACES[dataset]["point"],
+                     LABEL_FORMAT[dataset] % analysis["extremes"]["high"][1],
+                     HIGH_PRESSURE_PLACES[dataset]["region"])),
     }
     for name, text in (("wrap", "Whole vehicle"), ("low", "Lowest pressure"), ("high", "Highest pressure")):
         button = QtWidgets.QPushButton(text)
@@ -348,6 +395,30 @@ def build_window(dataset):
     surface_layout.addLayout(opacity_row)
     panel_layout.addWidget(surface_box)
 
+    # --- Pressure along the body ---
+    profile_box = QtWidgets.QGroupBox("Pressure along the body")
+    profile_layout = QtWidgets.QVBoxLayout(profile_box)
+    profile_layout.addWidget(QtWidgets.QLabel(
+        "The graph under the 3D view shows the pressure on the body from the front to "
+        "the rear, along two lines in the middle of the %s:" % dataset))
+    profile_layout.itemAt(0).widget().setWordWrap(True)
+    for name, text in (("roof", "roof line (top)"), ("underbody", "underbody line (bottom)")):
+        red, green, blue = PROFILE_COLORS[name]
+        profile_layout.addWidget(QtWidgets.QLabel(
+            "<span style='color:rgb(%d,%d,%d)'>&#9632;</span> %s"
+            % (255 * red, 255 * green, 255 * blue, text)))
+    profile_check = QtWidgets.QCheckBox("Show the two lines in 3D")
+    profile_check.setChecked(True)
+    profile_layout.addWidget(profile_check)
+    profile_text = QtWidgets.QLabel()
+    profile_text.setObjectName("details")
+    profile_text.setWordWrap(True)
+    profile_layout.addWidget(profile_text)
+    profile_layout.addWidget(hint("In the graph: \u25b2 highest, \u25bc lowest, dashed line = "
+                                  "steepest change (also a ball on the 3D line). Click in the "
+                                  "graph to put the front-back cut (x) at that place."))
+    panel_layout.addWidget(profile_box)
+
     # --- Cuts ---
     cuts_box = QtWidgets.QGroupBox("Cuts through the air")
     cuts_layout = QtWidgets.QGridLayout(cuts_box)
@@ -376,6 +447,24 @@ def build_window(dataset):
     cuts_layout.setColumnStretch(1, 1)
     cuts_layout.addWidget(hint("Moving a cut also switches it on. Reset puts it back "
                                "through the middle of the %s." % dataset), 3, 0, 1, 4)
+    # Density on the cuts (MW.2.2) and the min / max of each cut (MW.2.3): the cut
+    # colors show the pressure, the lines and green / orange markers the density.
+    isolines_check = QtWidgets.QCheckBox("Density lines on the cuts")
+    isolines_check.setChecked(True)
+    isolines_check.setToolTip("10 lines of equal air density, the same 10 values on every cut. "
+                              "Lines close together = the density changes a lot there.")
+    cuts_layout.addWidget(isolines_check, 4, 0, 1, 4)
+    # Markers go on ONE cut, chosen here (start: x, the cut the graph moves). With all
+    # three cuts on, markers on every cut could not be told apart.
+    markers_check = QtWidgets.QCheckBox("Lowest / highest values on cut")
+    markers_check.setToolTip("Sphere = pressure (blue lowest, red highest), cube = density "
+                             "(green lowest, orange highest), found on the chosen cut.")
+    cuts_layout.addWidget(markers_check, 5, 0, 1, 2)
+    marker_axis_combo = QtWidgets.QComboBox()
+    for axis in "xyz":
+        marker_axis_combo.addItem(axis, axis)
+    marker_axis_combo.setToolTip("The cut whose lowest / highest pressure and density are marked.")
+    cuts_layout.addWidget(marker_axis_combo, 5, 2, 1, 2)
     panel_layout.addWidget(cuts_box)
 
     # --- Colors and view ---
@@ -435,6 +524,8 @@ def build_window(dataset):
                 html.escape(COLOR_SOURCE_NAMES[color_state["used_source"]]))]
             rows += [html.escape(line) for line in color_detail_lines(scene)]
             rows.append("")
+            rows += [html.escape(line) for line in cut_feature_lines(scene)]
+            rows.append("")
             for line in check_state["lines"]:
                 # green for passed checks, salmon for failed ones, white otherwise
                 color = "#81c995" if "[ok]" in line or "pass" in line else (
@@ -454,6 +545,35 @@ def build_window(dataset):
             return work()
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
+
+    # ------------------------------------------------------------------ profile graph
+    number_format = LABEL_FORMAT[dataset]
+    profile_text.setText("<br>".join(html.escape(line).replace("  ", "&nbsp;&nbsp;")
+                                     for line in profile_summary_lines(profiles, number_format)))
+
+    def draw_profile_graph():
+        '''Draw the pressure profiles, their highest / lowest / steepest points and the x cut.'''
+        axes.clear()
+        axes.set_facecolor("#17181a")
+        for name, text in (("roof", "roof"), ("underbody", "underbody")):
+            profile = profiles[name]
+            color = PROFILE_COLORS[name]
+            axes.plot(profile["x"], profile["pressure"], color=color, linewidth=1.8, label=text)
+            axes.plot(*profile["max"], marker="^", markersize=10, color=color, linestyle="none")
+            axes.plot(*profile["min"], marker="v", markersize=10, color=color, linestyle="none")
+            axes.axvline(profile["steepest"][0], color=color, linestyle="--", linewidth=1.0, alpha=0.7)
+        if cut_visible(scene, "x"):
+            # where the front-back cut is, in viridis yellow like the slider handles
+            cut_x = scene["slice_planes"]["x"].GetOrigin()[0]
+            axes.axvline(cut_x, color="#fde725", linewidth=1.5, label="x cut")
+        axes.set_xlabel("x  (front \u2192 rear)", color="#e8eaed")
+        axes.set_ylabel("Pressure (%s)" % ("Pa" if dataset == "car" else "normalized"), color="#e8eaed")
+        axes.tick_params(colors="#bdc1c6")
+        for spine in axes.spines.values():
+            spine.set_color("#5f6368")
+        axes.grid(color="#3c4043", linewidth=0.6)
+        axes.legend(loc="best", facecolor="#26282b", edgecolor="#5f6368", labelcolor="#e8eaed")
+        canvas.draw_idle()
 
     # ------------------------------------------------------------------ actions
     def sync_density_controls(value):
@@ -510,8 +630,15 @@ def build_window(dataset):
             bounds = preset_bounds(analysis, name)
             if bounds is not None:
                 frame_bounds(scene, bounds)
-            status_bar.showMessage("Showing the %s (zoomed in; 'Back to the start view' returns)."
-                                   % PRESET_NAMES[name])
+            message = "Showing the %s (zoomed in; 'Back to the start view' returns)." % PRESET_NAMES[name]
+            if name == "high":
+                # Say plainly that this is one point, not the high-pressure region.
+                message = ("Highest single point, %s (p = %s). The high-pressure REGION is %s. "
+                           "'Back to the start view' returns." % (
+                               HIGH_PRESSURE_PLACES[dataset]["point"],
+                               LABEL_FORMAT[dataset] % analysis["extremes"]["high"][1],
+                               HIGH_PRESSURE_PLACES[dataset]["region"]))
+            status_bar.showMessage(message)
         render()
 
     for name, button in preset_buttons.items():
@@ -539,6 +666,8 @@ def build_window(dataset):
         run_busy("Cutting %s ..." % axis, lambda: set_cut_visible(scene, axis, visible))
         refresh_texts()
         render()
+        if axis == "x":
+            draw_profile_graph()               # the yellow x-cut line in the graph
         status_bar.showMessage("Cut %s %s." % (axis, "shown" if visible else "hidden"))
 
     def move_cut(axis):
@@ -564,6 +693,43 @@ def build_window(dataset):
     for axis in "xyz":
         make_cut_handlers(axis)
 
+    def on_isolines_check(checked):
+        '''Show or hide the density lines on the cuts.'''
+        set_cut_isolines_visible(scene, checked)
+        refresh_texts()
+        render()
+        status_bar.showMessage("Density lines %s." % ("shown" if checked else "hidden"))
+
+    def on_markers_check(checked):
+        '''Show or hide the min / max markers on the chosen cut.'''
+        run_busy("Finding the lowest / highest values on the cut ...",
+                 lambda: set_cut_markers_visible(scene, checked))
+        refresh_texts()
+        render()
+        show_marker_status()
+
+    def show_marker_status():
+        '''Tell where the markers are, or that their cut is switched off.'''
+        axis = marker_axis_combo.currentData()
+        if not markers_check.isChecked():
+            status_bar.showMessage("Markers hidden.")
+        elif not cut_visible(scene, axis):
+            status_bar.showMessage("Markers are drawn on cut %s: switch on cut %s." % (axis, axis))
+        else:
+            status_bar.showMessage("Markers on cut %s." % axis)
+
+    def on_marker_axis(_):
+        '''Move the markers to the chosen cut.'''
+        run_busy("Finding the lowest / highest values on the cut ...",
+                 lambda: set_marker_axis(scene, marker_axis_combo.currentData()))
+        refresh_texts()
+        render()
+        show_marker_status()
+
+    isolines_check.toggled.connect(on_isolines_check)
+    markers_check.toggled.connect(on_markers_check)
+    marker_axis_combo.currentIndexChanged.connect(on_marker_axis)
+
     def reset_cut(axis):
         '''Put one cut back to its start position (through the middle of the vehicle).'''
         start = int(SLICE_START[dataset][axis])
@@ -576,6 +742,8 @@ def build_window(dataset):
         if cut_visible(scene, axis):
             refresh_texts()
             render()
+            if axis == "x":
+                draw_profile_graph()
         status_bar.showMessage("Cut %s back at its start position %d." % (axis, start))
         print_status("cut %s reset" % axis)
 
@@ -631,11 +799,39 @@ def build_window(dataset):
 
     details_check.toggled.connect(on_details)
 
+    def on_profile_check(checked):
+        '''Show or hide the profile lines in the 3D view (the graph stays).'''
+        set_profiles_visible(scene, checked)
+        render()
+
+    profile_check.toggled.connect(on_profile_check)
+
+    def on_graph_click(event):
+        '''Click in the graph: put the front-back cut (x) at the clicked x and show it.'''
+        if event.inaxes is not axes or event.xdata is None:
+            return
+        slider = cut_sliders["x"]
+        x = int(min(max(round(event.xdata), slider.minimum()), slider.maximum()))
+        slider.blockSignals(True)
+        slider.setValue(x)
+        slider.blockSignals(False)
+        cut_values["x"].setText("%d" % x)
+        run_busy("Cutting x ...", lambda: set_cut_position(scene, "x", x))
+        show_cut("x", True)
+        status_bar.showMessage("Cut x moved to %d (clicked in the graph)." % x)
+        print_status("cut x from graph")
+
+    canvas.mpl_connect("button_press_event", on_graph_click)
+
     # ------------------------------------------------------------------ start state
     refresh_check()
     refresh_color_help()
     refresh_texts()
+    draw_profile_graph()
     print_status("start")
+    print("--- %s: pressure along the body ---" % dataset)
+    for line in profile_summary_lines(profiles, number_format):
+        print(line)
     status_bar.showMessage("Ready. Drag in the 3D view to turn it.")
 
     # Keep the VTK widget reachable (tests, and so Python does not free it early).
@@ -644,7 +840,7 @@ def build_window(dataset):
 
 
 def main(dataset=DATASET):
-    '''Show MW.3.2 in a Qt window; blocks until the window is closed.'''
+    '''Show MW.4 in a Qt window; blocks until the window is closed.'''
     application = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     main_window = build_window(dataset)
     main_window.show()
@@ -655,5 +851,5 @@ def main(dataset=DATASET):
 
 
 if __name__ == "__main__":
-    # python mw3_2.py car  -> dataset from the command line
+    # python mw4_app.py car  -> dataset from the command line
     main(sys.argv[1] if len(sys.argv) > 1 else DATASET)

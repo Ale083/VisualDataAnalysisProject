@@ -1,16 +1,22 @@
-# MW.3.2 colored isosurface - layer 1 of 3: DATA AND ANALYSIS.
+# MW.4 persona explorer - layer 1 of 3: DATA AND ANALYSIS.
+#
+# MW.4 asks: do the visualizations answer the persona questions, and if not, add
+# variants and interaction that do. This program grew out of MW.3.2 (the colored
+# isosurface, see mw3_2.py) and adds what the personas need on top of it.
 #
 # The program is split into three files, each with one job:
 #
-#   mw3_2_core.py   data + analysis     read the two .vtu files into one grid, find the
-#                                       pressure extremes, choose the preset isovalues,
-#                                       check an isosurface against criteria A / B
-#   mw3_2_scene.py  VTK visualization   the pipeline source -> filter -> mapper -> actor
-#                                       -> renderer, the viridis colors, the camera
-#   mw3_2.py        user interface      the Qt window and its controls; it only calls
-#                                       functions of the two files above
+#   mw4_analysis.py   data + analysis     read the two .vtu files into one grid, find the
+#                                         pressure extremes, choose the preset isovalues,
+#                                         check an isosurface against criteria A / B,
+#                                         measure the pressure profiles along the body
+#   mw4_pipeline.py   VTK visualization   the pipeline source -> filter -> mapper -> actor
+#                                         -> renderer, the viridis colors, the camera
+#   mw4_app.py        user interface      the Qt window, its controls and the profile
+#                                         graph; it only calls functions of the two files above
 #
-# Imports go one way only: main.py -> mw3_2 -> mw3_2_scene, mw3_2 -> mw3_2_core.
+# Imports go one way only: main.py -> mw4_app -> mw4_pipeline and mw4_app -> mw4_analysis;
+# both layers read the shared constants (ISOVALUE, REGION, CAMERA) from mw3_2.
 # This file draws nothing. It does use VTK filters (vtkContourFilter, vtkThreshold,
 # ...), but only to COMPUTE numbers, e.g. how many cells a surface cuts.
 #
@@ -23,6 +29,8 @@ import numpy as np
 import vtk
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
+from mw3_2 import interesting_isovalues
+
 DATA_DIR = Path(__file__).resolve().parent / "VIS_2026_WS_Data"
 
 DATASET = "train"   # "train" | "car"
@@ -34,14 +42,10 @@ FILES = {
     ("car", "density"): DATA_DIR / "Car_BMW" / "car_BMW_density.vtu",
 }
 
-# Start isovalues, chosen by contouring candidates and comparing the results:
-#   train: 0.99 -> a tube that follows the whole train; the nose region is clearly
-#                  low pressure. 0.98 gives only fragments, 1.005 a blob at the nose.
-#   car:   1.29 -> shows the car body (roof, flanks, wheel arches) plus the wake;
-#                  1.27 gives only small fragments, 1.285 mostly floor and wheels.
-# Both pass the same check panel (criterion A below): train 95.3% one skin,
-# x extent 1.06x the train; car 92.6% one skin, 1.35x the car.
-ISOVALUE = {"train": 0.99, "car": 1.29}
+# The "wrap" isovalue is the interesting value of MW.3.2 (ISOVALUE in mw3_2.py).
+# All three presets start from mw3_2.interesting_isovalues (the MW.3.1 values).
+# It passes the check panel below (criterion A): train 95.3% one skin, x extent
+# 1.06x the train; car 92.6% one skin, 1.35x the car.
 
 # x extent of the vehicle (data units), used by the "wraps the vehicle" check.
 # train: body occupies x = 0 .. 44000; car: active flow region x = -872 .. 3091.
@@ -75,6 +79,25 @@ MIN_FEATURE_CELLS = 200
 ZOOM_HALF = 0.05
 
 
+# Pressure profiles along the body (MW.4, persona questions "where on the body is
+# the pressure highest / lowest", "how does it change along the underbody, front
+# to rear", "where does it change most"). The grid is cut with the plane y = PROFILE_Y
+# along the vehicle; the vehicle is a hole in the grid, so the cut has a hole with
+# the shape of the vehicle's side view. The points on the edge of that hole lie ON
+# the body surface and carry its pressure.
+#   train: y = 0 is the middle of the train.
+#   car:   the data is one half of the car (y >= 0, y = 0 is the symmetry plane).
+#          The body surface starts at y = 13, so y = 0 misses it; at y = 100 the
+#          outline is complete (measured: 0 empty bins out of 120).
+PROFILE_Y = {"train": 0.0, "car": 100.0}
+# The outline is split into PROFILE_BINS slices along x; per slice the highest point
+# is on the roof line, the lowest on the underbody line. 120 bins = car ~40,
+# train ~400 data units per bin; each bin holds several outline points.
+PROFILE_BINS = 120
+# The steepest change is searched on the profile smoothed over this many bins, so a
+# single noisy point does not count as "the largest change".
+PROFILE_SMOOTH = 3
+
 def read_grid(dataset, field):
     '''Read one .vtu file ("pressure" or "density") and return the unstructured grid.'''
     path = FILES[(dataset, field)]
@@ -91,7 +114,7 @@ def read_grid(dataset, field):
 
 
 def load_density_grid_with_pressure(dataset):
-    '''Return the density grid that also carries the pressure array (needed for MW.3.2).'''
+    '''Return the density grid that also carries the pressure array (MW.3.2 / MW.4).'''
     # A contour filter works on ONE grid: it finds the surface from the active
     # scalars (density) and interpolates every other point array onto the surface.
     # Pressure is in a separate file, so we copy its array into the density grid.
@@ -292,10 +315,17 @@ def resolve_feature_isovalue(zoom, start, direction, step, extreme_value, pressu
 
 
 def analyze_dataset(grid, dataset):
-    '''Everything the program needs to know about one dataset: ambient density, extremes, presets (MW.3.2).'''
+    '''Everything the program needs to know about one dataset: ambient density, extremes, presets (MW.4).'''
     density = vtk_to_numpy(grid.GetPointData().GetArray("density"))
     pressure = vtk_to_numpy(grid.GetPointData().GetArray("pressure"))
-    ambient = float(np.median(density))                   # density of the undisturbed air
+    # Ambient = density of the UNDISTURBED air (free stream), taken at the inlet: the
+    # points in the first 1 % of the domain length, where the air has not met the
+    # vehicle yet (train 1.0000, car 1.29251 kg/m3). Not the median of all points:
+    # the grid is much finer near the vehicle, so most points lie in disturbed air.
+    points_x = vtk_to_numpy(grid.GetPoints().GetData())[:, 0]
+    domain_x_min, domain_x_max = grid.GetBounds()[0:2]
+    at_inlet = points_x <= domain_x_min + 0.01 * (domain_x_max - domain_x_min)
+    ambient = float(np.median(density[at_inlet]))
     density_range = (float(density.min()), float(density.max()))
     extremes = find_pressure_extremes(grid)
     vehicle_length = VEHICLE_X[dataset][1] - VEHICLE_X[dataset][0]
@@ -313,14 +343,17 @@ def analyze_dataset(grid, dataset):
     #         passes through that point, so the top of the color bar occurs on it
     # low / high are then moved toward the ambient density until the blob spans
     # MIN_FEATURE_CELLS cells (same rule for train and car, see resolve_feature_isovalue).
+    # The start values are the three interesting values of MW.3.1 / MW.3.2
+    # (mw3_2.interesting_isovalues), so all tasks start from the same surfaces.
     density_span = density_range[1] - density_range[0]
+    start = interesting_isovalues(density, pressure, dataset)
     presets = {
-        "wrap": float(ISOVALUE[dataset]),
+        "wrap": start["wrap"],
         "low": resolve_feature_isovalue(
-            zooms["low"], density_range[0] + 0.05 * density_span, +1, 0.001 * density_span,
+            zooms["low"], start["low"], +1, 0.001 * density_span,
             extremes["low"][1], extremes["range"]),
         "high": resolve_feature_isovalue(
-            zooms["high"], float(density[pressure.argmax()]), -1, 0.001 * density_span,
+            zooms["high"], start["high"], -1, 0.001 * density_span,
             extremes["high"][1], extremes["range"]),
     }
 
@@ -364,3 +397,86 @@ def preset_bounds(analysis, name):
     if piece_output.GetNumberOfCells() == 0:
         return None
     return piece_output.GetBounds()
+
+
+def body_outline(grid, dataset):
+    '''Points on the body surface where the plane y = PROFILE_Y cuts it, with their pressure (MW.4).'''
+    # vtkCutter gives the 2D slice of the grid (only ~0.2-0.4 s, much faster than
+    # extracting the whole vehicle surface). vtkFeatureEdges with BoundaryEdges keeps
+    # only the edges used by ONE slice cell: the outer border of the domain and the
+    # border of the hole where the vehicle is.
+    plane = vtk.vtkPlane()
+    plane.SetOrigin(0.0, PROFILE_Y[dataset], 0.0)
+    plane.SetNormal(0.0, 1.0, 0.0)
+    cutter = vtk.vtkCutter()
+    cutter.SetInputData(grid)
+    cutter.SetCutFunction(plane)
+    edges = vtk.vtkFeatureEdges()
+    edges.SetInputConnection(cutter.GetOutputPort())
+    edges.BoundaryEdgesOn()
+    edges.FeatureEdgesOff()
+    edges.NonManifoldEdgesOff()
+    edges.ManifoldEdgesOff()
+    edges.Update()
+    points = vtk_to_numpy(edges.GetOutput().GetPoints().GetData())
+    pressure = vtk_to_numpy(edges.GetOutput().GetPointData().GetArray("pressure"))
+
+    # Drop the outer border of the domain: keep the points away from its walls.
+    bounds = grid.GetBounds()
+    margin = 1e-4 * (bounds[1] - bounds[0])
+    on_vehicle = ((points[:, 0] > bounds[0] + margin) & (points[:, 0] < bounds[1] - margin)
+                  & (points[:, 2] > bounds[4] + margin) & (points[:, 2] < bounds[5] - margin))
+    return points[on_vehicle], pressure[on_vehicle]
+
+
+def profile_features(x, pressure):
+    '''Highest, lowest pressure and the steepest change (largest |dp/dx|) along one profile (MW.4).'''
+    # Moving average over PROFILE_SMOOTH bins; the ends keep their own values.
+    kernel = np.ones(PROFILE_SMOOTH) / PROFILE_SMOOTH
+    smooth = pressure.copy()
+    half = PROFILE_SMOOTH // 2
+    smooth[half:len(pressure) - half] = np.convolve(pressure, kernel, mode="valid")
+    # np.gradient: change of pressure per unit of x, also for unevenly spaced x.
+    slope = np.gradient(smooth, x)
+    steepest = int(np.abs(slope).argmax())
+    return {"max": (float(x[pressure.argmax()]), float(pressure.max())),
+            "min": (float(x[pressure.argmin()]), float(pressure.min())),
+            "steepest": (float(x[steepest]), float(slope[steepest]), float(pressure[steepest]))}
+
+
+def body_profiles(grid, dataset):
+    '''Pressure along the roof line and the underbody line of the vehicle, front to rear (MW.4).'''
+    points, pressure = body_outline(grid, dataset)
+    x_front, x_rear = float(points[:, 0].min()), float(points[:, 0].max())
+    bin_of_point = np.minimum(((points[:, 0] - x_front) / (x_rear - x_front) * PROFILE_BINS).astype(int),
+                              PROFILE_BINS - 1)
+    profiles = {}
+    for name, pick in (("roof", np.argmax), ("underbody", np.argmin)):
+        chosen = []
+        for bin_id in range(PROFILE_BINS):
+            in_bin = np.flatnonzero(bin_of_point == bin_id)
+            if len(in_bin) > 0:
+                # roof: the highest outline point of this slice of x; underbody: the lowest
+                chosen.append(in_bin[pick(points[in_bin, 2])])
+        chosen = np.array(chosen)
+        profile = {"points": points[chosen], "x": points[chosen, 0], "pressure": pressure[chosen]}
+        profile.update(profile_features(profile["x"], profile["pressure"]))
+        profiles[name] = profile
+    profiles["x_range"] = (x_front, x_rear)
+    return profiles
+
+
+def profile_summary_lines(profiles, number_format):
+    '''Text lines: highest, lowest pressure and steepest change of each profile (console and panel).'''
+    # Short lines (<= ~40 characters) so they fit the control panel without wrapping.
+    x_front, x_rear = profiles["x_range"]
+    lines = ["front x = %.0f, rear x = %.0f" % (x_front, x_rear)]
+    for name in ("roof", "underbody"):
+        profile = profiles[name]
+        lines.append(name)
+        for key, text in (("max", "highest "), ("min", "lowest  ")):
+            x, value = profile[key]
+            lines.append(("  %s " + number_format + "  at x = %.0f") % (text, value, x))
+        x, slope, _ = profile["steepest"]
+        lines.append("  steepest change at x = %.0f (%s)" % (x, "rising" if slope > 0 else "falling"))
+    return lines

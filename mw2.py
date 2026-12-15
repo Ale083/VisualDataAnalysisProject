@@ -181,6 +181,44 @@ class SliceScene:
         outline_actor.GetProperty().SetLineWidth(2)
         self.renderer.AddActor(outline_actor)
 
+    def add_dataset_extremes(self):
+        '''
+        Previous MW.1 context: the min / max of pressure and density in the WHOLE data set.
+        Same colors as the MW.1 spheres, drawn as wire spheres so they are not mixed up
+        with the solid markers of MW.2.3 (which mark the min / max in the slice only).
+        '''
+        #size from the cross section, not the length: the train is ~13x longer than
+        #high, and a sphere sized by its length would cover the whole slice
+        vb = self.vehicle_bounds
+        radius = 0.04 * max(vb[3] - vb[2], vb[5] - vb[4])
+        entries = []
+        for grid, name, min_color, max_color in (
+                (self.pressure_grid, "pressure", mw2_3.PRESSURE_MIN_COLOR, mw2_3.PRESSURE_MAX_COLOR),
+                (self.density_grid, "density", mw2_3.DENSITY_MIN_COLOR, mw2_3.DENSITY_MAX_COLOR)):
+            values = vtk_to_numpy(grid.GetPointData().GetArray(name))
+            min_value, min_position, max_value, max_position = mw1.find_min_and_max(values, grid)
+            for text, value, position, color in (("min", min_value, min_position, min_color),
+                                                 ("max", max_value, max_position, max_color)):
+                #a coarse sphere drawn as wireframe: few, clearly separated lines,
+                #so it reads as "open" even when it is small on the screen
+                source = vtk.vtkSphereSource()
+                source.SetCenter(position)
+                source.SetRadius(radius)
+                source.SetThetaResolution(10)
+                source.SetPhiResolution(8)
+                mapper = vtk.vtkPolyDataMapper()
+                mapper.SetInputConnection(source.GetOutputPort())
+                sphere = vtk.vtkActor()
+                sphere.SetMapper(mapper)
+                sphere.GetProperty().SetColor(color)
+                sphere.GetProperty().SetRepresentationToWireframe()
+                sphere.GetProperty().SetLineWidth(2)
+                sphere.GetProperty().LightingOff()   #full color on every line
+                self.renderer.AddActor(sphere)
+                entries.append((f"data set {text} {name} ({value:.6g}), wire sphere", color, "circle"))
+        legend = mw2_3.make_legend(entries, position=(0.01, 0.70))
+        self.renderer.AddViewProp(legend)
+
     def add_pressure_slice(self):
         '''
         MW.2.1: color the slice with the pressure (viridis).
@@ -467,6 +505,7 @@ def build_scene(dataset, part, fraction=SLICE_FRACTION):
 
     scene = SliceScene(dataset, part, fraction)
     scene.add_vehicle_and_outline()
+    scene.add_dataset_extremes()
     scene.add_pressure_slice()
     if part == "2.2":
         scene.add_density_contours()

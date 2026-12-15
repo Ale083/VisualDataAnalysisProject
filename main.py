@@ -4,6 +4,7 @@ import mw1
 import mw2
 import mw3_2
 import mw3_1
+import mw4_app
 
 window = tk.Tk()
 window.title("Visual Data Analysis")
@@ -78,6 +79,18 @@ tk.Button(
     window,
     text="Run MW.3.2 - Car",
     command=lambda: mw3_2.main("car"),
+).pack(padx=30, pady=10)
+
+tk.Button(
+    window,
+    text="Run MW.4 - Train",
+    command=lambda: mw4_app.main("train"),
+).pack(padx=30, pady=10)
+
+tk.Button(
+    window,
+    text="Run MW.4 - Car",
+    command=lambda: mw4_app.main("car"),
 ).pack(padx=30, pady=10)
 
 window.mainloop()

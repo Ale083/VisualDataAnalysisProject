@@ -4,7 +4,7 @@ from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 import mw1
 import mw2_3
-import mw3_2  #only to read the interesting isovalues (ISOVALUE), nothing is changed there
+import mw3_2  #only to read the shared isovalue rule, REGION and CAMERA (same as MW.3.2 and MW.4)
 
 # Percentiles of the density that are used as STARTING values for the 3 isosurfaces.
 # They are only a first guess. Use explore() to find really interesting values.
@@ -13,8 +13,9 @@ START_PERCENTILES = (1.0, 5.0, 99.0)
 # blue = low density, green = middle, red = high density
 ISO_COLORS = [(0.2, 0.4, 1.0), (0.2, 0.8, 0.4), (1.0, 0.2, 0.2)]
 
-# The 3 interesting isovalues are the SAME as the presets of MW.3.2 (keys 6 / 5 / 7 there),
-# computed in the same way, so both tasks always use identical values:
+# The 3 interesting isovalues are the START values of the presets in MW.4 (mw4_analysis.py),
+# computed in the same way (MW.4 then moves low / high a little toward the ambient density,
+# until the small surface is resolved by enough grid cells):
 #   low  : density.min() + 5% of the density range
 #          -> small surface around the lowest density = air is accelerated around an edge
 #   wrap : mw3_2.ISOVALUE (car 1.29, train 0.99), close to the median density
@@ -74,7 +75,7 @@ def print_density_percentiles(values):
 
 def compute_presets(values, dataset):
     '''
-    The 3 interesting isovalues, computed exactly like the presets in mw3_2.build_scene.
+    The 3 interesting isovalues (rule: mw3_2.interesting_isovalues, shared with MW.3.2 and MW.4).
     The "high" value needs the pressure (density at the point of maximum pressure).
     '''
     pressure_file, _ = mw1.get_file_paths(dataset)
@@ -82,16 +83,13 @@ def compute_presets(values, dataset):
     pressure = vtk_to_numpy(pressure_grid.GetPointData().GetArray("pressure"))
     if len(pressure) != len(values):
         raise RuntimeError("Pressure and density grids do not have the same points")
-    return {
-        "low": float(values.min() + 0.05 * (values.max() - values.min())),
-        "wrap": float(mw3_2.ISOVALUE[dataset]),
-        "high": float(values[pressure.argmax()]),
-    }
+    #the rule lives in mw3_2, so MW.3.1, MW.3.2 and MW.4 always use the same values
+    return mw3_2.interesting_isovalues(values, pressure, dataset)
 
 
 def pick_values(values, dataset):
     '''
-    The 3 isovalues (same as MW.3.2) with their name, meaning and opacity.
+    The 3 isovalues (start values of the MW.4 presets) with their name, meaning and opacity.
     Returns a list of (value, name, meaning, opacity) in the order low, wrap, high.
     '''
     presets = compute_presets(values, dataset)
